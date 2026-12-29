@@ -380,6 +380,23 @@ class Database:
                 (sub_id,),
             )
 
+    def reset_lecture_for_retry(self, sub_id: str):
+        """Clear cached transcript, summary, and processed/email markers."""
+        with self.conn:
+            self.conn.execute(
+                """UPDATE lectures
+                   SET transcript = NULL,
+                       summary = NULL,
+                       summary_model = NULL,
+                       processed_at = NULL,
+                       emailed_at = NULL,
+                       error_stage = NULL,
+                       error_msg = NULL,
+                       error_count = 0
+                   WHERE sub_id = ?""",
+                (sub_id,),
+            )
+
     def get_lecture(self, sub_id: str) -> dict | None:
         """Get a single lecture row by sub_id."""
         row = self.conn.execute(

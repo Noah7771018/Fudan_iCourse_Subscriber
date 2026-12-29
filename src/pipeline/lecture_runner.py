@@ -191,49 +191,58 @@ class LectureRunner:
             )
             return existing["transcript"], None
 
-        # Pull the audio handle.  ``schedule`` is idempotent — usually the
-        # previous lecture already kicked it off (Phase C), but for the
-        # first lecture in the batch we still need to fire it ourselves.
+        # Pull the audio handle and retry once if ffmpeg stops short of 90%
+        # of media duration. Never persist a truncated transcript as done.
         downloader = self._scheduler.audio_downloader
-        downloader.schedule(self._client, course_id, sub_id)
-        try:
-            handle = downloader.get(sub_id, timeout=120)
-        except TimeoutError as e:
-            self._reporter.info(f"    [SKIP] {e}")
-            self._db.update_error(sub_id, "transcribe", str(e))
-            return None, None
-        if handle is None:
-            # AudioDownloader returns None when get_video_url() returned
-            # None — i.e. the lecture has no playable video.
-            self._reporter.lecture_skip_no_video(
-                existing.get("sub_title", sub_id) if existing else sub_id
-            )
-            return None, None
+        max_attempts = 2
+        for attempt in range(1, max_attempts + 1):
+            downloader.schedule(self._client, course_id, sub_id)
+            try:
+                handle = downloader.get(sub_id, timeout=120)
+            except TimeoutError as e:
+                self._reporter.info(f"    [SKIP] {e}")
+                self._db.update_error(sub_id, "transcribe", str(e))
+                return None, None
+            if handle is None:
+                # AudioDownloader returns None when get_video_url() returned
+                # None — i.e. the lecture has no playable video.
+                self._reporter.lecture_skip_no_video(
+                    existing.get("sub_title", sub_id) if existing else sub_id
+                )
+                return None, None
 
-        try:
-            transcript, segments = self._transcriber.transcribe_tail(
-                handle.path, handle.process, handle.stderr_chunks,
-            )
-        except NoAudioStreamError as e:
-            self._reporter.info(f"    [SKIP] Video-only (no audio stream): {e}")
-            self._db.update_error(sub_id, "transcribe", str(e))
-            self._db.mark_processed(sub_id)
-            self._release_audio(sub_id)
-            return None, None
-        except IncompleteAudioError as e:
-            # tail mode doesn't enforce a 90% check, but if the transcriber
-            # ever raises this we save whatever we got so the next run can
-            # decide whether to retry.
-            self._reporter.info(f"    [WARN] Incomplete audio: {e}")
-            transcript = self._transcriber._last_transcript
-            segments = self._transcriber._last_segments
-        except Exception as e:
-            self._reporter.info(
-                f"    [FAIL] Transcription error: {type(e).__name__}: {e}"
-            )
-            self._db.update_error(sub_id, "transcribe", str(e))
-            self._release_audio(sub_id)
-            raise
+            try:
+                transcript, segments = self._transcriber.transcribe_tail(
+                    handle.path, handle.process, handle.stderr_chunks,
+                )
+                break
+            except NoAudioStreamError as e:
+                self._reporter.info(f"    [SKIP] Video-only (no audio stream): {e}")
+                self._db.update_error(sub_id, "transcribe", str(e))
+                self._db.mark_processed(sub_id)
+                self._release_audio(sub_id)
+                return None, None
+            except IncompleteAudioError as e:
+                self._reporter.info(
+                    f"    [WARN] Incomplete audio "
+                    f"(attempt {attempt}/{max_attempts}): {e}"
+                )
+                self._release_audio(sub_id)
+                if attempt < max_attempts:
+                    self._reporter.info(
+                        f"    [Retry] Re-fetching audio for {sub_id}..."
+                    )
+                    time.sleep(2)
+                    continue
+                self._db.update_error(sub_id, "transcribe", str(e))
+                raise
+            except Exception as e:
+                self._reporter.info(
+                    f"    [FAIL] Transcription error: {type(e).__name__}: {e}"
+                )
+                self._db.update_error(sub_id, "transcribe", str(e))
+                self._release_audio(sub_id)
+                raise
 
         self._db.update_transcript(sub_id, transcript)
         return transcript, segments

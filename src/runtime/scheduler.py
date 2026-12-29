@@ -199,12 +199,16 @@ class AudioDownloader:
 
                 cmd = [
                     "ffmpeg", "-y",
+                    "-nostdin",
                     "-headers", headers,
+                    "-rw_timeout", "30000000",
                     "-reconnect", "1",
                     "-reconnect_streamed", "1",
+                    "-reconnect_on_network_error", "1",
                     "-reconnect_delay_max", "5",
                     "-i", vpn_url,
                     "-vn",
+                    "-map", "0:a:0?",
                     "-ar", "16000",
                     "-ac", "1",
                     "-f", "f32le",
@@ -215,17 +219,18 @@ class AudioDownloader:
                     stderr=subprocess.PIPE,
                 )
 
-                # Drain stderr so the pipe never deadlocks.  Keep last few KB
-                # for diagnostics if ffmpeg dies.
+                # Drain stderr so the pipe never deadlocks.  Keep the head
+                # (contains Duration:) plus the tail (latest errors/progress).
                 stderr_chunks: list[bytes] = []
+                head_keep = 128
+                tail_keep = 1024
 
                 def _drain():
                     try:
                         for chunk in proc.stderr:
                             stderr_chunks.append(chunk)
-                            if len(stderr_chunks) > 2048:
-                                # keep only the tail to bound memory
-                                del stderr_chunks[: -1024]
+                            if len(stderr_chunks) > head_keep + tail_keep * 2:
+                                del stderr_chunks[head_keep:-tail_keep]
                     except Exception:
                         pass
 

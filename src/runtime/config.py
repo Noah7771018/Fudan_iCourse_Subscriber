@@ -172,6 +172,13 @@ COURSE_IDS = [
     if c.strip()
 ]
 
+# Optional comma-separated sub_ids to force re-transcribe & re-summarize.
+FORCE_SUB_IDS = {
+    s.strip()
+    for s in os.environ.get("FORCE_SUB_IDS", "").split(",")
+    if s.strip()
+}
+
 # 学期级课程目录爬取（已弃用 — main.py 现在自动发现所有学期）。
 # 保留此变量仅用于兼容老部署环境，新部署无需设置。
 # 例：CRAWL_TERM=25

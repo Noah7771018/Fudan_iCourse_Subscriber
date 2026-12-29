@@ -106,10 +106,7 @@ _KR_NOISE_RE = re.compile(r"[가-힯ᄀ-ᇿ㄰-㆏]+")
 _CN_FILLER_WORDS = r"嗯|呃|啊+|哦+|哈+|呵+|唉|哎|哟|嗨|喔+|噢+|啧|嘶|啧|唔+"
 _EN_FILLER_WORDS = (
     r"yeah|yep|yup|ok|okay|uh+|um+|hmm+|ohh*|huh+|hey+|"
-    r"you know|i mean|"
-    r"the|it|its|that|this|these|those|"
-    r"of|to|for|a|an|be|was|were|do|does|did|"
-    r"just|only|very|really|actually"
+    r"you know|i mean"
 )
 # Pattern: filler word surrounded by punctuation on either side.
 # Requires AT LEAST ONE punctuation neighbour (leading or trailing) so
@@ -170,7 +167,7 @@ def _postprocess_segment(text: str) -> str:
     text = _ORPHAN_PUNCT_RE.sub("。", text)
     text = _WS_COLLAPSE_RE.sub(" ", text)
     text = text.strip(_EDGE_PUNCT).strip()
-    if text in (".", "。", "？", "。", "!", "；", "，"):
+    if text in (".", "。", "？", "!", "；", "，"):
         return ""
     return text
 
@@ -382,6 +379,9 @@ class Transcriber:
         segments: list[dict] = []
         total_read = 0      # samples
         total_bytes = 0
+        pcm_remainder = b""
+        pending_samples = np.empty(0, dtype=np.float32)
+        eof_seen = False
         last_report = t0
         last_segment_at = 0.0
         silence_marked = False
@@ -395,13 +395,29 @@ class Transcriber:
 
             raw = read_fn(BYTES_PER_SECOND)
             if not raw:
-                if is_eof_fn():
+                if eof_seen:
                     break
+                if is_eof_fn():
+                    # Do at least one more read after EOF is signalled so we
+                    # drain any tail bytes written between the last empty read
+                    # and process exit.
+                    eof_seen = True
+                    continue
                 if wait_on_empty_sec > 0:
                     time.sleep(wait_on_empty_sec)
                 continue
 
             total_bytes += len(raw)
+            if pcm_remainder:
+                raw = pcm_remainder + raw
+                pcm_remainder = b""
+            rem_bytes = len(raw) % BYTES_PER_SAMPLE
+            if rem_bytes:
+                pcm_remainder = raw[-rem_bytes:]
+                raw = raw[:-rem_bytes]
+            if not raw:
+                continue
+
             samples = np.frombuffer(raw, dtype=np.float32)
             total_read += len(samples)
             audio_pos = total_read / SAMPLE_RATE
@@ -414,12 +430,16 @@ class Transcriber:
                     f"[Transcriber] Progress: {audio_pos:.0f}s audio,"
                     f" {total_bytes / 1024 / 1024:.1f} MB consumed,"
                     f" {speed_kbps:.1f} KB/s,"
-                    f" {len(segments)} segments so far{_resource_meter("cpu")}",
+                    f" {len(segments)} segments so far{_resource_meter('cpu')}",
                     flush=True,
                 )
                 last_report = now
 
-            # Feed VAD in WINDOW_SIZE chunks
+            # Feed VAD strictly in WINDOW_SIZE chunks, carrying leftovers over
+            if pending_samples.size:
+                samples = np.concatenate((pending_samples, samples))
+                pending_samples = np.empty(0, dtype=np.float32)
+
             prev_count = len(segments)
             idx = 0
             while idx + WINDOW_SIZE <= len(samples):
@@ -428,7 +448,7 @@ class Transcriber:
                 self._drain_segments(segments)
 
             if idx < len(samples):
-                self._vad.accept_waveform(samples[idx:])
+                pending_samples = samples[idx:].copy()
 
             if len(segments) > prev_count:
                 last_segment_at = audio_pos
@@ -457,7 +477,12 @@ class Transcriber:
                     flush=True,
                 )
 
-        # Flush VAD
+        # Flush leftover partial VAD window and VAD buffer
+        if pending_samples.size:
+            padded = np.zeros(WINDOW_SIZE, dtype=np.float32)
+            padded[:pending_samples.size] = pending_samples
+            self._vad.accept_waveform(padded)
+            self._drain_segments(segments)
         self._vad.flush()
         self._drain_segments(segments)
 
@@ -530,6 +555,25 @@ class Transcriber:
                 flush=True,
             )
 
+        self._last_transcript = transcript
+        self._last_segments = segments
+
+        # Enforce 90% completeness check across BOTH tail and pipe modes so a
+        # mid-stream ffmpeg EOF / WebVPN drop is never persisted as a complete
+        # transcript.
+        if self._media_duration and self._media_duration > 0:
+            ratio = duration / self._media_duration
+            if ratio < 0.9:
+                stderr_tail = stderr_output.decode(errors="replace")[-500:]
+                raise IncompleteAudioError(
+                    f"Only received {duration:.0f}s of "
+                    f"{self._media_duration:.0f}s audio ({ratio:.0%}). "
+                    f"Connection may have dropped.\n"
+                    f"stderr (last 500 chars):\n{stderr_tail}",
+                    actual_duration=duration,
+                    expected_duration=self._media_duration,
+                )
+
         print(
             f"[Transcriber] Done at {time.strftime('%H:%M:%S')}: "
             f"{duration:.0f}s audio, {total_bytes / 1024 / 1024:.1f} MB, "
@@ -538,8 +582,6 @@ class Transcriber:
             f"in {elapsed:.0f}s",
             flush=True,
         )
-        self._last_transcript = transcript
-        self._last_segments = segments
         return transcript, segments
 
     # ── Public mode 1 — disk tail-f (preferred) ─────────────────────────
@@ -674,18 +716,6 @@ class Transcriber:
                 proc.kill()
             proc.wait()
             stderr_thread.join(timeout=5)
-
-        # transcribe_url enforces the 90 % completeness check
-        if self._media_duration and self._media_duration > 0:
-            ratio = self._last_duration / self._media_duration
-            if ratio < 0.9:
-                raise IncompleteAudioError(
-                    f"Only received {self._last_duration:.0f}s of "
-                    f"{self._media_duration:.0f}s audio ({ratio:.0%}). "
-                    f"Connection may have dropped.",
-                    actual_duration=self._last_duration,
-                    expected_duration=self._media_duration,
-                )
 
         return transcript, segments
 

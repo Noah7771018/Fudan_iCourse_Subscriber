@@ -109,6 +109,16 @@ def _enumerate_lectures(client: ICourseClient, db: Database,
                 deduped.append(lec)
             lectures = deduped
 
+            if config.FORCE_SUB_IDS:
+                for lec in lectures:
+                    sid = str(lec["sub_id"])
+                    if sid in config.FORCE_SUB_IDS:
+                        reporter.info(
+                            f"  [Force] Resetting {sid} "
+                            f"({lec.get('sub_title', sid)}) for re-run"
+                        )
+                        db.reset_lecture_for_retry(sid)
+
             known_processed = db.get_processed_sub_ids(course_id)
             new_lectures = [
                 lec for lec in lectures

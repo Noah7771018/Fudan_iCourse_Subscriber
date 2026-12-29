@@ -7,6 +7,11 @@ on:
         description: "Comma-separated course IDs to process (e.g. 30004,30005)"
         required: true
         type: string
+      force_sub_ids:
+        description: "Optional comma-separated sub_ids to force re-transcribe & re-summarize (e.g. 738308)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -158,6 +163,7 @@ jobs:
           UISPsw: ${{ secrets.UISPSW }}
           UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
           COURSE_IDS: ${{ inputs.course_ids }}
+          FORCE_SUB_IDS: ${{ inputs.force_sub_ids }}
           DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
